@@ -466,6 +466,47 @@ pub fn find(archive: &[u8], path: &[u8]) -> Option<(usize, usize)> {
     found
 }
 
+/// Read one member's bytes by exact path.
+///
+/// This exists alongside `find` because `find` returns an offset and a length,
+/// and a caller cannot prove that range lies inside the archive — an
+/// `Option<(usize, usize)>` says nothing about its contents. Copying the bytes
+/// out here keeps that reasoning where it belongs: `entries` already establishes
+/// the bound from its own guard, so no caller has to re-derive it.
+///
+/// Prefer this unless the copy matters.
+pub fn read_file(archive: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    let all = entries(archive);
+    let mut i: usize = 0;
+    let mut found: Option<Vec<u8>> = None;
+    while i < all.len() {
+        let e = &all[i];
+        if (e.kind == REGULAR || e.kind == REGULAR_OLD) && same(e.name.as_slice(), path) {
+            // `begin` is clamped into the archive first, so `available` is a
+            // plain subtraction and `begin + take ≤ len` holds unconditionally.
+            // Clamping only `available` leaves the claim false in the very case
+            // it was meant to cover: with `start` past the end, `available` is 0
+            // but `start + 0` still exceeds the length.
+            let begin = if e.start <= archive.len() {
+                e.start
+            } else {
+                archive.len()
+            };
+            let available = archive.len() - begin;
+            let take = if e.size < available { e.size } else { available };
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut k: usize = 0;
+            while k < take {
+                bytes.push(archive[begin + k]);
+                k += 1;
+            }
+            found = Some(bytes);
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Whether the archive contains a regular file at `path`.
 pub fn contains(archive: &[u8], path: &[u8]) -> bool {
     match find(archive, path) {

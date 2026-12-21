@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::vec::Vec;
 
-use rattle_tar::{contains, entries, find, is_contained, sole_prefix};
+use rattle_tar::{contains, entries, find, is_contained, read_file, sole_prefix};
 
 const LONG: &str =
     "./deep/aaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccc/dddddddddddddddddddd/eeeeeeeeeeeeeeeeeeee/target.txt";
@@ -123,6 +123,23 @@ fn check_format(out: &mut Vec<u8>, fails: &mut u32, dir: &str, name: &str, label
         !contains(a, "./absent.txt".as_bytes()),
         "  reports a missing file as missing",
     );
+
+    // read_file must agree with find, byte for byte, and say None where find does.
+    let direct = read_file(a, "./plain.txt".as_bytes());
+    say(out, fails, text_is(&direct, "hello tar\n"), "  read_file agrees with find");
+    let deep_direct = read_file(a, LONG.as_bytes());
+    say(
+        out,
+        fails,
+        text_is(&deep_direct, "deep file contents\n"),
+        "  read_file reads the 131-byte path too",
+    );
+    let absent = read_file(a, "./absent.txt".as_bytes());
+    let none = match absent {
+        Some(_) => false,
+        None => true,
+    };
+    say(out, fails, none, "  read_file returns None for a missing file");
 }
 
 fn main() -> io::Result<ExitCode> {

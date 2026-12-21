@@ -33,7 +33,7 @@ test suite builds all three and checks each.
 
 ```starlark
 # MODULE.bazel
-bazel_dep(name = "rattle_tar", version = "0.1.0")
+bazel_dep(name = "rattle_tar", version = "0.2.0")
 ```
 
 ```rattle
@@ -58,6 +58,7 @@ pub const BLOCK: usize = 512;
 pub struct Entry { pub name: Vec<u8>, pub start: usize, pub size: usize, pub kind: u8 }
 
 pub fn entries(archive: &[u8]) -> Vec<Entry>
+pub fn read_file(archive: &[u8], path: &[u8]) -> Option<Vec<u8>>     // prefer this
 pub fn find(archive: &[u8], path: &[u8]) -> Option<(usize, usize)>   // (start, size)
 pub fn contains(archive: &[u8], path: &[u8]) -> bool
 pub fn sole_prefix(archive: &[u8]) -> Option<Vec<u8>>
@@ -70,7 +71,12 @@ preconditions here are all internal — `entries` establishes them from its own
 loop condition.
 
 `find` matches **regular files only**, so a directory entry named `a/b` does not
-answer a lookup for the file `a/b`.
+answer a lookup for the file `a/b`. `read_file` is the same lookup returning the
+bytes, and is usually what you want: an `Option<(usize, usize)>` says nothing
+about its contents, so a caller cannot prove the returned range lies inside the
+archive. Copying the bytes out keeps that reasoning in `entries`, which already
+establishes the bound from its own guard. The offset form stays for callers who
+cannot afford the copy.
 
 `sole_prefix` returns the archive's single top-level directory, when there is
 exactly one. That is what a Bazel registry calls `strip_prefix`, and both GitHub
@@ -127,7 +133,7 @@ tests/make-fixtures.sh /tmp/rattle-tar-fixtures
 bazel run //tests/cases:cases -- /tmp/rattle-tar-fixtures
 ```
 
-31 cases, self-checking — it exits non-zero on any failure:
+34 cases, self-checking — it exits non-zero on any failure:
 
 | Group | What it checks |
 |---|---|
@@ -135,6 +141,7 @@ bazel run //tests/cases:cases -- /tmp/rattle-tar-fixtures
 | `git archive` tarball | finds `rattle-crypto-0.3.0/MODULE.bazel` in a real GitHub release asset, confirms its declared version, and recovers `sole_prefix` — this archive carries the `pax_global_header` that stricter readers reject |
 | zip slip | absolute paths, leading `..`, interior `..`, trailing `..`, the empty path; and that `..a` is still accepted |
 | malformed input | empty archive, truncated header, all-zero blocks, and 1 KiB of pseudorandom bytes — each must yield no members rather than inventing one |
+| `read_file` | agrees with `find` byte-for-byte on both the short and the 131-byte path, and returns `None` where `find` does |
 
 The malformed cases are where the proofs and the tests meet: the proofs say none
 of that input can crash the reader, and the tests say it does not hallucinate

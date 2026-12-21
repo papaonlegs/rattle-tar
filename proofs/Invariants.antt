@@ -4,7 +4,7 @@ from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.rattle_tar.crate.given {𝓁} use
     checksum_ok-given, clone_bytes-given, entries-given, field-given, find-given,
     first_segment-given, full_name-given, is_contained-given, is_zero_block-given, octal-given,
-    pax_path-given, same-given, sole_prefix-given
+    pax_path-given, read_file-given, same-given, sole_prefix-given
 from native.List use length
 
 abbrev pub octal : octal-given
@@ -73,6 +73,14 @@ abbrev pub same : same-given
 same = record {
   loop-i = λ now. now.i ≤ length now.args.a.now;
   loop-i-measure = λ now. length now.args.a - now.i;
+}
+
+abbrev pub read_file : read_file-given
+read_file = record {
+  loop-i = λ now. now.i ≤ length now.all;
+  loop-i-measure = λ now. length now.all - now.i;
+  loop-k = λ now. (now.k ≤ now.take) × (now.begin + now.take ≤ length now.args.archive.now);
+  loop-k-measure = λ now. now.take - now.k;
 }
 
 abbrev pub find : find-given
