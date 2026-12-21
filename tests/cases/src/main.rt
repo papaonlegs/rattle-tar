@@ -1,0 +1,256 @@
+//! Self-checking tests for the tar reader. Prints a line per case and exits
+//! non-zero if any expectation fails, so `bazel run` is a test and not a report.
+//!
+//! The fixtures are produced by GNU tar in its three formats, because the three
+//! encode a long path three different ways: ustar splits it across `prefix` and
+//! `name`, GNU writes an `L` record before the entry, and PAX writes an `x`
+//! record holding `path=`. A reader that handles only one of them looks correct
+//! until it meets an archive from a different writer.
+#![dialect(Rust)]
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::vec::Vec;
+
+use rattle_tar::{contains, entries, find, is_contained, sole_prefix};
+
+const LONG: &str =
+    "./deep/aaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccc/dddddddddddddddddddd/eeeeeeeeeeeeeeeeeeee/target.txt";
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+fn say(out: &mut Vec<u8>, fails: &mut u32, ok: bool, label: &str) {
+    push_str(out, if ok { "ok   " } else { "FAIL " });
+    push_str(out, label);
+    out.push(b'\n');
+    if !ok {
+        *fails += 1;
+    }
+}
+
+/// The bytes of a member, by path.
+fn member(archive: &[u8], path: &str) -> Option<Vec<u8>> {
+    match find(archive, path.as_bytes()) {
+        Some((start, size)) => {
+            let mut out: Vec<u8> = Vec::new();
+            let mut i: usize = 0;
+            while i < size {
+                out.push(archive[start + i]);
+                i += 1;
+            }
+            Some(out)
+        }
+        None => None,
+    }
+}
+
+fn text_is(got: &Option<Vec<u8>>, want: &str) -> bool {
+    match got {
+        Some(bytes) => {
+            let w = want.as_bytes();
+            if bytes.len() != w.len() {
+                return false;
+            }
+            let mut i: usize = 0;
+            while i < w.len() {
+                if bytes[i] != w[i] {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn check_format(out: &mut Vec<u8>, fails: &mut u32, dir: &str, name: &str, label: &str) {
+    let mut path = String::new();
+    path.push_str(dir);
+    path.push_str("/");
+    path.push_str(name);
+
+    push_str(out, "\n");
+    push_str(out, label);
+    push_str(out, "\n");
+
+    let archive = match fs::read(path.as_str()) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            say(out, fails, false, "  could not read the fixture");
+            return;
+        }
+    };
+    let a = archive.as_slice();
+
+    let all = entries(a);
+    say(out, fails, all.len() >= 3, "  finds at least three members");
+
+    // The short path, present in every format the same way.
+    let plain = member(a, "./plain.txt");
+    say(out, fails, text_is(&plain, "hello tar\n"), "  reads ./plain.txt");
+
+    // The 131-byte path. This is the case each format encodes differently.
+    let deep = member(a, LONG);
+    say(
+        out,
+        fails,
+        text_is(&deep, "deep file contents\n"),
+        "  reads the 131-byte path",
+    );
+
+    // A directory entry must not answer a lookup for a file.
+    say(
+        out,
+        fails,
+        !contains(a, "./deep".as_bytes()),
+        "  a directory does not match a file lookup",
+    );
+
+    // Nothing invented.
+    say(
+        out,
+        fails,
+        !contains(a, "./absent.txt".as_bytes()),
+        "  reports a missing file as missing",
+    );
+}
+
+fn main() -> io::Result<ExitCode> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut fails: u32 = 0;
+
+    let args: Vec<String> = env::args().collect();
+    let dir = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        String::from("/root/tarfix")
+    };
+
+    check_format(&mut out, &mut fails, dir.as_str(), "ustar.tar", "ustar: prefix + name split");
+    check_format(&mut out, &mut fails, dir.as_str(), "gnu.tar", "GNU: L longname record");
+    check_format(&mut out, &mut fails, dir.as_str(), "pax.tar", "PAX: x record with path=");
+
+    // A real GitHub-shaped archive: git archive --prefix, which also carries a
+    // pax_global_header that a stricter reader would reject outright.
+    push_str(&mut out, "\ngit archive with a prefix\n");
+    let mut gpath = String::new();
+    gpath.push_str(dir.as_str());
+    gpath.push_str("/release.tar");
+    match fs::read(gpath.as_str()) {
+        Ok(bytes) => {
+            let a = bytes.as_slice();
+            say(
+                &mut out,
+                &mut fails,
+                contains(a, "rattle-crypto-0.3.0/MODULE.bazel".as_bytes()),
+                "  finds rattle-crypto-0.3.0/MODULE.bazel",
+            );
+            let decl = member(a, "rattle-crypto-0.3.0/MODULE.bazel");
+            let right = match decl {
+                Some(ref text) => {
+                    let mut seen = false;
+                    let needle = "version = \"0.3.0\"".as_bytes();
+                    let mut i: usize = 0;
+                    while i + needle.len() <= text.len() {
+                        let mut j: usize = 0;
+                        let mut same = true;
+                        while j < needle.len() {
+                            if text[i + j] != needle[j] {
+                                same = false;
+                            }
+                            j += 1;
+                        }
+                        if same {
+                            seen = true;
+                        }
+                        i += 1;
+                    }
+                    seen
+                }
+                None => false,
+            };
+            say(&mut out, &mut fails, right, "  its MODULE.bazel declares version 0.3.0");
+            let prefix = sole_prefix(a);
+            let prefix_ok = match prefix {
+                Some(ref p) => {
+                    let w = "rattle-crypto-0.3.0".as_bytes();
+                    if p.len() != w.len() {
+                        false
+                    } else {
+                        let mut i: usize = 0;
+                        let mut same = true;
+                        while i < w.len() {
+                            if p[i] != w[i] {
+                                same = false;
+                            }
+                            i += 1;
+                        }
+                        same
+                    }
+                }
+                None => false,
+            };
+            say(
+                &mut out,
+                &mut fails,
+                prefix_ok,
+                "  sole_prefix is rattle-crypto-0.3.0",
+            );
+        }
+        Err(_) => say(&mut out, &mut fails, false, "  could not read release.tar"),
+    }
+
+    // Path containment, which anything that extracts needs before it writes.
+    push_str(&mut out, "\npath containment (zip slip)\n");
+    say(&mut out, &mut fails, is_contained("a/b/c.txt".as_bytes()), "  accepts a relative path");
+    say(&mut out, &mut fails, is_contained("..a/b".as_bytes()), "  accepts a name merely starting with dots");
+    say(&mut out, &mut fails, !is_contained("/etc/passwd".as_bytes()), "  rejects an absolute path");
+    say(&mut out, &mut fails, !is_contained("../etc/passwd".as_bytes()), "  rejects a leading ..");
+    say(&mut out, &mut fails, !is_contained("a/../../etc/passwd".as_bytes()), "  rejects an interior ..");
+    say(&mut out, &mut fails, !is_contained("a/..".as_bytes()), "  rejects a trailing ..");
+    say(&mut out, &mut fails, !is_contained("".as_bytes()), "  rejects the empty path");
+
+    // Malformed input. The proofs say none of this can panic; these cases check
+    // that it also answers sensibly rather than inventing members.
+    push_str(&mut out, "\nmalformed input\n");
+    let empty: [u8; 0] = [];
+    say(&mut out, &mut fails, entries(&empty).len() == 0, "  empty archive has no members");
+    let short: [u8; 100] = [0; 100];
+    say(&mut out, &mut fails, entries(&short).len() == 0, "  a truncated header yields nothing");
+    let zeros: [u8; 1024] = [0; 1024];
+    say(&mut out, &mut fails, entries(&zeros).len() == 0, "  all-zero blocks end the archive");
+    let mut garbage: [u8; 1024] = [0; 1024];
+    let mut g: usize = 0;
+    while g < 1024 {
+        garbage[g] = ((g * 37 + 11) & 0xff) as u8;
+        g += 1;
+    }
+    say(
+        &mut out,
+        &mut fails,
+        entries(&garbage).len() == 0,
+        "  random bytes fail the checksum and yield nothing",
+    );
+
+    if fails == 0 {
+        push_str(&mut out, "\nPASS — every case behaved as expected.\n");
+    } else {
+        push_str(&mut out, "\nFAILED\n");
+    }
+    io::stdout().write_all(out.as_slice())?;
+    Ok(if fails == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}

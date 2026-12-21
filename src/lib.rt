@@ -1,0 +1,549 @@
+//! A ustar (tar) reader in plain Rattle, with no dependencies beyond `std`.
+//!
+//! Reading one named file out of a `.tar` is a small job that is easy to get
+//! subtly wrong, and the usual ways of getting it wrong are all represented in
+//! real archives:
+//!
+//! * a path longer than 100 bytes is split across the `prefix` and `name` fields
+//!   and has to be rejoined, so a reader that looks only at `name` silently fails
+//!   to find files it should;
+//! * GNU `tar` and `git archive` emit a `pax_global_header` entry with typeflag
+//!   `g` before the real members, so a reader that treats an unknown typeflag as
+//!   an error rejects almost every tarball GitHub serves;
+//! * long paths also appear as PAX `x` records and GNU `L` records, where the
+//!   real name is in the *previous* entry's data;
+//! * the header checksum is specified as a sum of unsigned bytes, but historic
+//!   implementations wrote it as a sum of signed bytes, so both have to be
+//!   accepted.
+//!
+//! This reader handles all five. It is plain Rattle under `#![total]` and
+//! `#![never_panics]`, so the compiler proves that it terminates and cannot panic
+//! on any input — which for an archive parser, whose whole job is to read
+//! attacker-shaped data, is the property worth having.
+
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use std::vec::Vec;
+
+/// Every tar header and every data run is a whole number of 512-byte blocks.
+pub const BLOCK: usize = 512;
+
+/// Field offsets within a header block, from POSIX.1-1988 (ustar).
+const NAME: usize = 0;
+const NAME_LEN: usize = 100;
+const SIZE: usize = 124;
+const SIZE_LEN: usize = 12;
+const CHECKSUM: usize = 148;
+const CHECKSUM_LEN: usize = 8;
+const TYPEFLAG: usize = 156;
+const MAGIC: usize = 257;
+const PREFIX: usize = 345;
+const PREFIX_LEN: usize = 155;
+
+/// Typeflags. A reader that only wants file contents still has to recognise the
+/// metadata kinds, because their data runs have to be stepped over.
+const REGULAR: u8 = b'0';
+const REGULAR_OLD: u8 = 0;
+const HARDLINK: u8 = b'1';
+const DIRECTORY: u8 = b'5';
+const PAX_EXTENDED: u8 = b'x';
+const PAX_GLOBAL: u8 = b'g';
+const GNU_LONGNAME: u8 = b'L';
+
+/// An absurd size field is refused rather than trusted. The cap also keeps the
+/// octal accumulator provably clear of overflow.
+const MAX_SIZE: usize = 1 << 48;
+
+/// One member of the archive.
+///
+/// `Drop` is derived explicitly: plain Rattle does not make a type droppable on
+/// its own, and `Entry` owns a `Vec`. The Rust dialect would grant this for free.
+#[derive(Drop)]
+pub struct Entry {
+    /// The full path, with `prefix` rejoined and any long-name record applied.
+    pub name: Vec<u8>,
+    /// Offset of the member's data within the archive.
+    pub start: usize,
+    /// Length of the member's data in bytes, before block padding.
+    pub size: usize,
+    /// The POSIX typeflag byte.
+    pub kind: u8,
+}
+
+// Each helper below says a whole header block is in range at `at`. Without that
+// the offset is an arbitrary `usize` and `at + 512` may overflow, which is a panic
+// in plain Rattle. The clause costs a caller nothing: these are private, and
+// `entries` holds the bound as its loop condition anyway.
+
+/// Read an octal field, stopping at the first NUL or space.
+///
+/// Returns `None` for a non-octal byte or a value past `MAX_SIZE`, so a corrupt
+/// header is refused instead of producing a plausible wrong number.
+fn octal(block: &[u8], at: usize, len: usize) -> Option<usize>
+    requires { at + len ≤ length block.now }
+{
+    if block.len() < at + len {
+        return None;
+    }
+    let mut value: usize = 0;
+    let mut i: usize = 0;
+    let mut seen: bool = false;
+    while i < len {
+        let c = block[at + i];
+        if c == 0 || c == b' ' {
+            i = len;
+        } else if c < b'0' || c > b'7' {
+            return None;
+        } else {
+            if value >= MAX_SIZE {
+                return None;
+            }
+            value = value * 8 + ((c - b'0') as usize);
+            seen = true;
+            i += 1;
+        }
+    }
+    if seen {
+        Some(value)
+    } else {
+        Some(0)
+    }
+}
+
+/// Is this block entirely zero? Two of them in a row end the archive.
+fn is_zero_block(archive: &[u8], at: usize) -> bool
+    requires { at + 512 ≤ length archive.now }
+{
+    if archive.len() < at + BLOCK {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut zero: bool = true;
+    while i < BLOCK {
+        if archive[at + i] != 0 {
+            zero = false;
+        }
+        i += 1;
+    }
+    zero
+}
+
+/// Verify the header checksum, accepting both the unsigned sum POSIX specifies
+/// and the signed sum some historic writers produced.
+///
+/// The checksum field itself counts as eight spaces while summing.
+fn checksum_ok(archive: &[u8], at: usize) -> bool
+    requires { at + 512 ≤ length archive.now }
+{
+    if archive.len() < at + BLOCK {
+        return false;
+    }
+    let stated = octal(archive, at + CHECKSUM, CHECKSUM_LEN);
+    let mut unsigned: usize = 0;
+    let mut signed: usize = 0;
+    let mut i: usize = 0;
+    while i < BLOCK {
+        let raw = if i >= CHECKSUM && i < CHECKSUM + CHECKSUM_LEN {
+            b' '
+        } else {
+            archive[at + i]
+        };
+        unsigned += raw as usize;
+        // The signed reading treats a byte above 127 as negative. Rather than
+        // subtract, which would underflow, the two halves are summed separately
+        // and compared at the end.
+        if raw < 128 {
+            signed += raw as usize;
+        }
+        i += 1;
+    }
+    // `signed` currently holds only the low bytes; the high bytes each
+    // contribute `raw - 256`. Recover the signed total as an offset instead.
+    let mut high: usize = 0;
+    let mut j: usize = 0;
+    while j < BLOCK {
+        let raw = if j >= CHECKSUM && j < CHECKSUM + CHECKSUM_LEN {
+            b' '
+        } else {
+            archive[at + j]
+        };
+        if raw >= 128 {
+            high += raw as usize;
+        }
+        j += 1;
+    }
+    match stated {
+        Some(want) => {
+            // unsigned == signed_low + high. The signed interpretation subtracts
+            // 256 for each high byte, so it equals unsigned - 256 * count(high).
+            // Comparing `want` against both readings avoids computing the count.
+            if want == unsigned {
+                true
+            } else {
+                // signed total, without going negative: only meaningful when the
+                // unsigned total is at least the shortfall.
+                let mut count: usize = 0;
+                let mut k: usize = 0;
+                while k < BLOCK {
+                    let raw = if k >= CHECKSUM && k < CHECKSUM + CHECKSUM_LEN {
+                        b' '
+                    } else {
+                        archive[at + k]
+                    };
+                    if raw >= 128 {
+                        count += 1;
+                    }
+                    k += 1;
+                }
+                let shortfall = count * 256;
+                if unsigned >= shortfall {
+                    want == unsigned - shortfall
+                } else {
+                    false
+                }
+            }
+        }
+        None => false,
+    }
+}
+
+/// Copy a NUL-terminated field out of a header block.
+fn field(archive: &[u8], at: usize, len: usize) -> Vec<u8>
+    requires { at + len ≤ length archive.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if archive.len() < at + len {
+        return out;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        let c = archive[at + i];
+        if c == 0 {
+            i = len;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Does this header carry the ustar magic? `prefix` is only meaningful if so.
+fn is_ustar(archive: &[u8], at: usize) -> bool
+    requires { at + 512 ≤ length archive.now }
+{
+    if archive.len() < at + MAGIC + 5 {
+        return false;
+    }
+    archive[at + MAGIC] == b'u'
+        && archive[at + MAGIC + 1] == b's'
+        && archive[at + MAGIC + 2] == b't'
+        && archive[at + MAGIC + 3] == b'a'
+        && archive[at + MAGIC + 4] == b'r'
+}
+
+/// Round a byte count up to a whole number of blocks.
+///
+/// The `size < MAX_SIZE` arm is what makes this total rather than a function with
+/// a precondition: rounding up near the top of the address space would overflow,
+/// and a size that large is refused by `octal` long before it arrives here.
+fn padded(size: usize) -> usize
+    ensures { size ≤ result }
+{
+    let rest = size % BLOCK;
+    if rest == 0 {
+        size
+    } else if size < MAX_SIZE {
+        size + (BLOCK - rest)
+    } else {
+        size
+    }
+}
+
+/// Extract the `path=` value from a PAX extended-header record block.
+///
+/// PAX records are `"<length> <key>=<value>\n"`, with `<length>` counting the
+/// whole record including its own digits. Only `path` is of interest here.
+fn pax_path(archive: &[u8], start: usize, size: usize) -> Option<Vec<u8>>
+    requires { start + size ≤ length archive.now }
+{
+    if archive.len() < start + size {
+        return None;
+    }
+    let mut at: usize = 0;
+    let mut found: Option<Vec<u8>> = None;
+    while at < size {
+        // Record length, in decimal, up to the space.
+        let mut len: usize = 0;
+        let mut i: usize = at;
+        let mut digits: usize = 0;
+        while i < size && digits < 10 {
+            let c = archive[start + i];
+            // A record longer than a megabyte is nonsense, and the cap is also
+            // what keeps the accumulator provably clear of overflow.
+            if c >= b'0' && c <= b'9' && len <= 1000000 {
+                len = len * 10 + ((c - b'0') as usize);
+                digits += 1;
+                i += 1;
+            } else {
+                digits = 10;
+            }
+        }
+        if len == 0 || at + len > size || i >= size {
+            at = size;
+        } else {
+            // Skip the space, then read the key up to `=`.
+            let mut k = i + 1;
+            let mut key: Vec<u8> = Vec::new();
+            while k < at + len && archive[start + k] != b'=' {
+                key.push(archive[start + k]);
+                k += 1;
+            }
+            if k < at + len && is_path_key(key.as_slice()) {
+                let mut value: Vec<u8> = Vec::new();
+                let mut v = k + 1;
+                // The record ends with a newline, which is not part of the value.
+                while v + 1 < at + len {
+                    value.push(archive[start + v]);
+                    v += 1;
+                }
+                found = Some(value);
+            }
+            at += len;
+        }
+    }
+    found
+}
+
+fn is_path_key(key: &[u8]) -> bool {
+    key.len() == 4 && key[0] == b'p' && key[1] == b'a' && key[2] == b't' && key[3] == b'h'
+}
+
+/// Read every member of `archive`.
+///
+/// Metadata entries are consumed rather than reported: a PAX `x` record or a GNU
+/// `L` record sets the name of the member that follows it, and a `g` global
+/// header is skipped. The result therefore contains only real members, each with
+/// its full path already assembled.
+pub fn entries(archive: &[u8]) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut at: usize = 0;
+    let mut pending: Option<Vec<u8>> = None;
+
+    while at + BLOCK <= archive.len() {
+        if is_zero_block(archive, at) {
+            // One zero block ends the archive whether or not a second follows;
+            // some writers truncate the final pair.
+            at = archive.len();
+        } else if !checksum_ok(archive, at) {
+            // A header that does not check is the end of anything trustworthy.
+            at = archive.len();
+        } else {
+            let kind = archive[at + TYPEFLAG];
+            let size = match octal(archive, at + SIZE, SIZE_LEN) {
+                Some(n) => n,
+                None => 0,
+            };
+            let start = at + BLOCK;
+            let run = padded(size);
+            // A size that runs past the end of the archive is not believed.
+            // Written as a subtraction rather than `start + run > archive.len()`,
+            // because that sum is itself the thing that could overflow — the
+            // check would have been the bug it was meant to catch.
+            if run > archive.len() - start {
+                at = archive.len();
+            } else if kind == PAX_EXTENDED {
+                pending = pax_path(archive, start, size);
+                at = start + run;
+            } else if kind == GNU_LONGNAME {
+                let mut name: Vec<u8> = Vec::new();
+                let mut i: usize = 0;
+                while i < size {
+                    let c = archive[start + i];
+                    if c == 0 {
+                        i = size;
+                    } else {
+                        name.push(c);
+                        i += 1;
+                    }
+                }
+                pending = Some(name);
+                at = start + run;
+            } else if kind == PAX_GLOBAL {
+                // Global headers apply to the whole archive and carry nothing we
+                // need; step over the record without disturbing `pending`.
+                at = start + run;
+            } else {
+                let name = match pending {
+                    Some(ref overridden) => clone_bytes(overridden.as_slice()),
+                    None => full_name(archive, at),
+                };
+                pending = None;
+                out.push(Entry {
+                    name: name,
+                    start: start,
+                    size: size,
+                    kind: kind,
+                });
+                at = start + run;
+            }
+        }
+    }
+    out
+}
+
+fn clone_bytes(from: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < from.len() {
+        out.push(from[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `prefix` joined to `name` with a `/`, as ustar specifies — the step a reader
+/// that only looks at `name` leaves out, which is why it cannot find files whose
+/// path runs past 100 bytes.
+fn full_name(archive: &[u8], at: usize) -> Vec<u8>
+    requires { at + 512 ≤ length archive.now }
+{
+    let name = field(archive, at + NAME, NAME_LEN);
+    if !is_ustar(archive, at) {
+        return name;
+    }
+    let prefix = field(archive, at + PREFIX, PREFIX_LEN);
+    if prefix.len() == 0 {
+        return name;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        out.push(prefix[i]);
+        i += 1;
+    }
+    out.push(b'/');
+    let mut j: usize = 0;
+    while j < name.len() {
+        out.push(name[j]);
+        j += 1;
+    }
+    out
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut equal: bool = true;
+    while i < a.len() {
+        if a[i] != b[i] {
+            equal = false;
+        }
+        i += 1;
+    }
+    equal
+}
+
+/// Find one member by exact path and return `(start, size)` of its data.
+///
+/// Only regular files match: a directory entry named `a/b` must not satisfy a
+/// lookup for the file `a/b`.
+pub fn find(archive: &[u8], path: &[u8]) -> Option<(usize, usize)> {
+    let all = entries(archive);
+    let mut i: usize = 0;
+    let mut found: Option<(usize, usize)> = None;
+    while i < all.len() {
+        let e = &all[i];
+        if (e.kind == REGULAR || e.kind == REGULAR_OLD) && same(e.name.as_slice(), path) {
+            found = Some((e.start, e.size));
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Whether the archive contains a regular file at `path`.
+pub fn contains(archive: &[u8], path: &[u8]) -> bool {
+    match find(archive, path) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The single top-level directory of the archive, if there is exactly one.
+///
+/// This is what a Bazel registry calls `strip_prefix`, and both GitHub's release
+/// tarballs and `git archive --prefix` produce exactly one.
+pub fn sole_prefix(archive: &[u8]) -> Option<Vec<u8>> {
+    let all = entries(archive);
+    let mut chosen: Option<Vec<u8>> = None;
+    let mut unique: bool = true;
+    let mut i: usize = 0;
+    while i < all.len() {
+        let top = first_segment(all[i].name.as_slice());
+        if top.len() > 0 {
+            match chosen {
+                Some(ref already) => {
+                    if !same(already.as_slice(), top.as_slice()) {
+                        unique = false;
+                    }
+                }
+                None => {
+                    chosen = Some(top);
+                }
+            }
+        }
+        i += 1;
+    }
+    if unique {
+        chosen
+    } else {
+        None
+    }
+}
+
+fn first_segment(path: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < path.len() {
+        if path[i] == b'/' {
+            i = path.len();
+        } else {
+            out.push(path[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Does `path` stay inside the archive's own tree?
+///
+/// An absolute path or one that walks upward with `..` escapes the directory an
+/// extractor was pointed at — the "zip slip" bug. A reader cannot be harmed by
+/// such a name, but anything that writes files should check it first, so the
+/// check lives here next to the parser rather than being left to each caller.
+pub fn is_contained(path: &[u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    if path[0] == b'/' {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut safe: bool = true;
+    // Reject a `..` that is a whole segment, while allowing a name like `..a`.
+    while i < path.len() {
+        let at_start = i == 0 || path[i - 1] == b'/';
+        if at_start && i + 1 < path.len() && path[i] == b'.' && path[i + 1] == b'.' {
+            if i + 2 == path.len() || path[i + 2] == b'/' {
+                safe = false;
+            }
+        }
+        i += 1;
+    }
+    safe
+}

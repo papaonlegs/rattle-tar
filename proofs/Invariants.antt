@@ -1,0 +1,100 @@
+from RattleGenerated.Prelude use ThisTarget, ◌≡◌
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rattle_tar.crate.given {𝓁} use
+    checksum_ok-given, clone_bytes-given, entries-given, field-given, find-given,
+    first_segment-given, full_name-given, is_contained-given, is_zero_block-given, octal-given,
+    pax_path-given, same-given, sole_prefix-given
+from native.List use length
+
+abbrev pub octal : octal-given
+octal = record {
+  loop-i = λ now. (now.i ≤ now.args.len) × (now.value < 2 ^ 52);
+  loop-i-measure = λ now. now.args.len - now.i;
+}
+
+abbrev pub is_zero_block : is_zero_block-given
+is_zero_block = record {
+  loop-i = λ now. now.i ≤ 512;
+  loop-i-measure = λ now. 512 - now.i;
+}
+
+abbrev pub checksum_ok : checksum_ok-given
+checksum_ok = record {
+  loop-i = λ now. (now.i ≤ 512) × (now.unsigned ≤ 255 * now.i) × (now.signed ≤ 255 * now.i);
+  loop-i-measure = λ now. 512 - now.i;
+  loop-j = λ now. (now.j ≤ 512) × (now.high ≤ 255 * now.j);
+  loop-j-measure = λ now. 512 - now.j;
+  loop-k = λ now. (now.k ≤ 512) × (now.count ≤ now.k);
+  loop-k-measure = λ now. 512 - now.k;
+}
+
+abbrev pub field : field-given
+field = record {
+  loop-i = λ now. now.i ≤ now.args.len;
+  loop-i-measure = λ now. now.args.len - now.i;
+}
+
+abbrev pub pax_path : pax_path-given
+pax_path = record {
+  loop-at = λ now. now.at ≤ now.args.size;
+  loop-at-measure = λ now. now.args.size - now.at;
+  loop-i = λ now. (now.i ≤ now.args.size) × (now.digits ≤ 10) × (now.len ≤ 10000009);
+  loop-i-measure = λ now. (now.args.size - now.i) + (10 - now.digits);
+  loop-k = λ now. now.k ≤ now.args.size;
+  loop-k-measure = λ now. now.args.size - now.k;
+  loop-v = λ now. now.v ≤ now.args.size;
+  loop-v-measure = λ now. now.args.size - now.v;
+}
+
+abbrev pub entries : entries-given
+entries = record {
+  loop-at = λ now. now.at ≤ length now.args.archive.now;
+  loop-at-measure = λ now. length now.args.archive - now.at;
+  loop-i = λ now. (now.i ≤ now.size) × (now.start + now.size ≤ length now.args.archive.now);
+  loop-i-measure = λ now. now.size - now.i;
+}
+
+abbrev pub clone_bytes : clone_bytes-given
+clone_bytes = record {
+  loop-i = λ now. now.i ≤ length now.args.from.now;
+  loop-i-measure = λ now. length now.args.from - now.i;
+}
+
+abbrev pub full_name : full_name-given
+full_name = record {
+  loop-i = λ now. now.i ≤ length now.prefix;
+  loop-i-measure = λ now. length now.prefix - now.i;
+  loop-j = λ now. now.j ≤ length now.name;
+  loop-j-measure = λ now. length now.name - now.j;
+}
+
+abbrev pub same : same-given
+same = record {
+  loop-i = λ now. now.i ≤ length now.args.a.now;
+  loop-i-measure = λ now. length now.args.a - now.i;
+}
+
+abbrev pub find : find-given
+find = record {
+  loop-i = λ now. now.i ≤ length now.all;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub sole_prefix : sole_prefix-given
+sole_prefix = record {
+  loop-i = λ now. now.i ≤ length now.all;
+  loop-i-measure = λ now. length now.all - now.i;
+}
+
+abbrev pub first_segment : first_segment-given
+first_segment = record {
+  loop-i = λ now. now.i ≤ length now.args.path.now;
+  loop-i-measure = λ now. length now.args.path - now.i;
+}
+
+abbrev pub is_contained : is_contained-given
+is_contained = record {
+  loop-i = λ now. now.i ≤ length now.args.path.now;
+  loop-i-measure = λ now. length now.args.path - now.i;
+}
