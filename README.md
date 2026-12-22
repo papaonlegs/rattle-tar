@@ -33,7 +33,7 @@ test suite builds all three and checks each.
 
 ```starlark
 # MODULE.bazel
-bazel_dep(name = "rattle_tar", version = "0.2.0")
+bazel_dep(name = "rattle_tar", version = "0.2.1")
 ```
 
 ```rattle
@@ -133,7 +133,7 @@ tests/make-fixtures.sh /tmp/rattle-tar-fixtures
 bazel run //tests/cases:cases -- /tmp/rattle-tar-fixtures
 ```
 
-34 cases, self-checking — it exits non-zero on any failure:
+38 cases, self-checking — it exits non-zero on any failure:
 
 | Group | What it checks |
 |---|---|
@@ -146,6 +146,16 @@ bazel run //tests/cases:cases -- /tmp/rattle-tar-fixtures
 The malformed cases are where the proofs and the tests meet: the proofs say none
 of that input can crash the reader, and the tests say it does not hallucinate
 members either.
+
+The harness is plain Rattle (since 0.2.1). Each check is a `#[total]` function
+over the fixture's bytes, so the build proves the checks can't panic or hang on
+any archive; only `main`, which reads the fixtures and prints, is
+`#[unconfined] #[partial]`. These planted bugs were each caught (exit 1) and
+then reverted:
+
+- `is_contained` accepting a trailing `..`: `rejects a trailing ..` fails;
+- ustar ignoring the `prefix` field: the 131-byte path fails for `find` and
+  `read_file` in the ustar fixture.
 
 ## Licence
 
