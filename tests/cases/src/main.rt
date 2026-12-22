@@ -6,12 +6,18 @@
 //! `name`, GNU writes an `L` record before the entry, and PAX writes an `x`
 //! record holding `path=`. A reader that handles only one of them looks correct
 //! until it meets an archive from a different writer.
-#![dialect(Rust)]
+//!
+//! Plain Rattle, not the Rust dialect. Every check is a `#[total]` function
+//! that takes the fixture's bytes and writes into a report buffer, so the build
+//! proves the checks can't panic or hang on any archive. Only `main`, which
+//! reads the fixtures and prints, is `#[unconfined] #[partial]`.
+#![targets("x86_64-linux")]
 
 use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::string::String;
 use std::vec::Vec;
 
 use rattle_tar::{contains, entries, find, is_contained, read_file, sole_prefix};
@@ -19,78 +25,64 @@ use rattle_tar::{contains, entries, find, is_contained, read_file, sole_prefix};
 const LONG: &str =
     "./deep/aaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccc/dddddddddddddddddddd/eeeeeeeeeeeeeeeeeeee/target.txt";
 
+#[total]
 fn push_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        out.push(b[i]);
-        i += 1;
-    }
+    out.extend_from_slice(s.as_bytes());
 }
 
+#[total]
 fn say(out: &mut Vec<u8>, fails: &mut u32, ok: bool, label: &str) {
     push_str(out, if ok { "ok   " } else { "FAIL " });
     push_str(out, label);
     out.push(b'\n');
     if !ok {
-        *fails += 1;
+        *fails = fails.saturating_add(1);
     }
 }
 
-/// The bytes of a member, by path.
+/// The bytes of a member, by path. `None` also if `find` gave a span outside
+/// the archive, which a correct reader never does.
+#[total]
 fn member(archive: &[u8], path: &str) -> Option<Vec<u8>> {
-    match find(archive, path.as_bytes()) {
-        Some((start, size)) => {
-            let mut out: Vec<u8> = Vec::new();
-            let mut i: usize = 0;
-            while i < size {
-                out.push(archive[start + i]);
-                i += 1;
-            }
-            Some(out)
-        }
-        None => None,
-    }
+    let (start, size) = find(archive, path.as_bytes())?;
+    let end = start.checked_add(size)?;
+    let bytes = archive.get(start..end)?;
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(bytes);
+    Some(out)
 }
 
+#[total]
 fn text_is(got: &Option<Vec<u8>>, want: &str) -> bool {
     match got {
-        Some(bytes) => {
-            let w = want.as_bytes();
-            if bytes.len() != w.len() {
-                return false;
-            }
-            let mut i: usize = 0;
-            while i < w.len() {
-                if bytes[i] != w[i] {
-                    return false;
-                }
-                i += 1;
-            }
-            true
-        }
+        Some(bytes) => bytes.as_slice() == want.as_bytes(),
         None => false,
     }
 }
 
-fn check_format(out: &mut Vec<u8>, fails: &mut u32, dir: &str, name: &str, label: &str) {
-    let mut path = String::new();
-    path.push_str(dir);
-    path.push_str("/");
-    path.push_str(name);
+/// Whether `needle` occurs anywhere in `hay`.
+#[total]
+fn has_sub(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
+}
 
+/// The cases for one fixture. `archive` is `None` if it could not be read.
+#[total]
+fn check_format(out: &mut Vec<u8>, fails: &mut u32, archive: &Option<Vec<u8>>, label: &str) {
     push_str(out, "\n");
     push_str(out, label);
     push_str(out, "\n");
 
-    let archive = match fs::read(path.as_str()) {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    let a = match archive {
+        Some(bytes) => bytes.as_slice(),
+        None => {
             say(out, fails, false, "  could not read the fixture");
             return;
         }
     };
-    let a = archive.as_slice();
 
     let all = entries(a);
     say(out, fails, all.len() >= 3, "  finds at least three members");
@@ -135,139 +127,112 @@ fn check_format(out: &mut Vec<u8>, fails: &mut u32, dir: &str, name: &str, label
         "  read_file reads the 131-byte path too",
     );
     let absent = read_file(a, "./absent.txt".as_bytes());
-    let none = match absent {
-        Some(_) => false,
-        None => true,
-    };
-    say(out, fails, none, "  read_file returns None for a missing file");
+    say(out, fails, absent.is_none(), "  read_file returns None for a missing file");
 }
 
-fn main() -> io::Result<ExitCode> {
+/// A real GitHub-shaped archive: git archive --prefix, which also carries a
+/// pax_global_header that a stricter reader would reject outright.
+#[total]
+fn check_release(out: &mut Vec<u8>, fails: &mut u32, archive: &Option<Vec<u8>>) {
+    push_str(out, "\ngit archive with a prefix\n");
+    let a = match archive {
+        Some(bytes) => bytes.as_slice(),
+        None => {
+            say(out, fails, false, "  could not read release.tar");
+            return;
+        }
+    };
+    say(
+        out,
+        fails,
+        contains(a, "rattle-crypto-0.3.0/MODULE.bazel".as_bytes()),
+        "  finds rattle-crypto-0.3.0/MODULE.bazel",
+    );
+    let right = match member(a, "rattle-crypto-0.3.0/MODULE.bazel") {
+        Some(text) => has_sub(text.as_slice(), "version = \"0.3.0\"".as_bytes()),
+        None => false,
+    };
+    say(out, fails, right, "  its MODULE.bazel declares version 0.3.0");
+    let prefix_ok = match sole_prefix(a) {
+        Some(p) => p.as_slice() == "rattle-crypto-0.3.0".as_bytes(),
+        None => false,
+    };
+    say(out, fails, prefix_ok, "  sole_prefix is rattle-crypto-0.3.0");
+}
+
+/// Path containment, which anything that extracts needs before it writes.
+#[total]
+fn check_containment(out: &mut Vec<u8>, fails: &mut u32) {
+    push_str(out, "\npath containment (zip slip)\n");
+    say(out, fails, is_contained("a/b/c.txt".as_bytes()), "  accepts a relative path");
+    say(out, fails, is_contained("..a/b".as_bytes()), "  accepts a name merely starting with dots");
+    say(out, fails, !is_contained("/etc/passwd".as_bytes()), "  rejects an absolute path");
+    say(out, fails, !is_contained("../etc/passwd".as_bytes()), "  rejects a leading ..");
+    say(out, fails, !is_contained("a/../../etc/passwd".as_bytes()), "  rejects an interior ..");
+    say(out, fails, !is_contained("a/..".as_bytes()), "  rejects a trailing ..");
+    say(out, fails, !is_contained("".as_bytes()), "  rejects the empty path");
+}
+
+/// Malformed input. The proofs say none of this can panic; these cases check
+/// that it also answers sensibly rather than inventing members.
+#[total]
+fn check_malformed(out: &mut Vec<u8>, fails: &mut u32) {
+    push_str(out, "\nmalformed input\n");
+    let empty: [u8; 0] = [];
+    say(out, fails, entries(&empty).len() == 0, "  empty archive has no members");
+    let short: [u8; 100] = [0; 100];
+    say(out, fails, entries(&short).len() == 0, "  a truncated header yields nothing");
+    let zeros: [u8; 1024] = [0; 1024];
+    say(out, fails, entries(&zeros).len() == 0, "  all-zero blocks end the archive");
+    // Byte g is (g * 37 + 11) mod 256, as before.
+    let mut garbage: Vec<u8> = Vec::new();
+    let mut b: u8 = 11;
+    for _ in 0..1024 {
+        garbage.push(b);
+        b = b.wrapping_add(37);
+    }
+    say(
+        out,
+        fails,
+        entries(garbage.as_slice()).len() == 0,
+        "  random bytes fail the checksum and yield nothing",
+    );
+}
+
+#[unconfined]
+#[partial]
+fn read(dir: &str, name: &str) -> Option<Vec<u8>> {
+    let mut path = String::new();
+    path.push_str(dir);
+    path.push_str("/");
+    path.push_str(name);
+    fs::read(path.as_str()).ok()
+}
+
+#[unconfined]
+#[partial]
+fn main() -> ExitCode {
     let mut out: Vec<u8> = Vec::new();
     let mut fails: u32 = 0;
 
     let args: Vec<String> = env::args().collect();
-    let dir = if args.len() > 1 {
-        args[1].clone()
-    } else {
-        String::from("/root/tarfix")
+    let dir = match args.get(1) {
+        Some(d) => d.clone(),
+        None => String::from("/root/tarfix"),
     };
 
-    check_format(&mut out, &mut fails, dir.as_str(), "ustar.tar", "ustar: prefix + name split");
-    check_format(&mut out, &mut fails, dir.as_str(), "gnu.tar", "GNU: L longname record");
-    check_format(&mut out, &mut fails, dir.as_str(), "pax.tar", "PAX: x record with path=");
-
-    // A real GitHub-shaped archive: git archive --prefix, which also carries a
-    // pax_global_header that a stricter reader would reject outright.
-    push_str(&mut out, "\ngit archive with a prefix\n");
-    let mut gpath = String::new();
-    gpath.push_str(dir.as_str());
-    gpath.push_str("/release.tar");
-    match fs::read(gpath.as_str()) {
-        Ok(bytes) => {
-            let a = bytes.as_slice();
-            say(
-                &mut out,
-                &mut fails,
-                contains(a, "rattle-crypto-0.3.0/MODULE.bazel".as_bytes()),
-                "  finds rattle-crypto-0.3.0/MODULE.bazel",
-            );
-            let decl = member(a, "rattle-crypto-0.3.0/MODULE.bazel");
-            let right = match decl {
-                Some(ref text) => {
-                    let mut seen = false;
-                    let needle = "version = \"0.3.0\"".as_bytes();
-                    let mut i: usize = 0;
-                    while i + needle.len() <= text.len() {
-                        let mut j: usize = 0;
-                        let mut same = true;
-                        while j < needle.len() {
-                            if text[i + j] != needle[j] {
-                                same = false;
-                            }
-                            j += 1;
-                        }
-                        if same {
-                            seen = true;
-                        }
-                        i += 1;
-                    }
-                    seen
-                }
-                None => false,
-            };
-            say(&mut out, &mut fails, right, "  its MODULE.bazel declares version 0.3.0");
-            let prefix = sole_prefix(a);
-            let prefix_ok = match prefix {
-                Some(ref p) => {
-                    let w = "rattle-crypto-0.3.0".as_bytes();
-                    if p.len() != w.len() {
-                        false
-                    } else {
-                        let mut i: usize = 0;
-                        let mut same = true;
-                        while i < w.len() {
-                            if p[i] != w[i] {
-                                same = false;
-                            }
-                            i += 1;
-                        }
-                        same
-                    }
-                }
-                None => false,
-            };
-            say(
-                &mut out,
-                &mut fails,
-                prefix_ok,
-                "  sole_prefix is rattle-crypto-0.3.0",
-            );
-        }
-        Err(_) => say(&mut out, &mut fails, false, "  could not read release.tar"),
-    }
-
-    // Path containment, which anything that extracts needs before it writes.
-    push_str(&mut out, "\npath containment (zip slip)\n");
-    say(&mut out, &mut fails, is_contained("a/b/c.txt".as_bytes()), "  accepts a relative path");
-    say(&mut out, &mut fails, is_contained("..a/b".as_bytes()), "  accepts a name merely starting with dots");
-    say(&mut out, &mut fails, !is_contained("/etc/passwd".as_bytes()), "  rejects an absolute path");
-    say(&mut out, &mut fails, !is_contained("../etc/passwd".as_bytes()), "  rejects a leading ..");
-    say(&mut out, &mut fails, !is_contained("a/../../etc/passwd".as_bytes()), "  rejects an interior ..");
-    say(&mut out, &mut fails, !is_contained("a/..".as_bytes()), "  rejects a trailing ..");
-    say(&mut out, &mut fails, !is_contained("".as_bytes()), "  rejects the empty path");
-
-    // Malformed input. The proofs say none of this can panic; these cases check
-    // that it also answers sensibly rather than inventing members.
-    push_str(&mut out, "\nmalformed input\n");
-    let empty: [u8; 0] = [];
-    say(&mut out, &mut fails, entries(&empty).len() == 0, "  empty archive has no members");
-    let short: [u8; 100] = [0; 100];
-    say(&mut out, &mut fails, entries(&short).len() == 0, "  a truncated header yields nothing");
-    let zeros: [u8; 1024] = [0; 1024];
-    say(&mut out, &mut fails, entries(&zeros).len() == 0, "  all-zero blocks end the archive");
-    let mut garbage: [u8; 1024] = [0; 1024];
-    let mut g: usize = 0;
-    while g < 1024 {
-        garbage[g] = ((g * 37 + 11) & 0xff) as u8;
-        g += 1;
-    }
-    say(
-        &mut out,
-        &mut fails,
-        entries(&garbage).len() == 0,
-        "  random bytes fail the checksum and yield nothing",
-    );
+    check_format(&mut out, &mut fails, &read(dir.as_str(), "ustar.tar"), "ustar: prefix + name split");
+    check_format(&mut out, &mut fails, &read(dir.as_str(), "gnu.tar"), "GNU: L longname record");
+    check_format(&mut out, &mut fails, &read(dir.as_str(), "pax.tar"), "PAX: x record with path=");
+    check_release(&mut out, &mut fails, &read(dir.as_str(), "release.tar"));
+    check_containment(&mut out, &mut fails);
+    check_malformed(&mut out, &mut fails);
 
     if fails == 0 {
         push_str(&mut out, "\nPASS — every case behaved as expected.\n");
     } else {
         push_str(&mut out, "\nFAILED\n");
     }
-    io::stdout().write_all(out.as_slice())?;
-    Ok(if fails == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    let _ = io::stdout().write_all(out.as_slice());
+    if fails == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
